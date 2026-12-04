@@ -466,8 +466,15 @@ def main():
     parser.add_argument("--format", type=str, choices=["all", "onnx", "tflite"], default="all", help="Output format [default: all]")
     parser.add_argument("--tflite", action="store_true", help="Shortcut to export TFLite format (microWakeWord / ESPHome)")
     parser.add_argument("--quantize", action="store_true", help="Enable dynamic range INT8 quantization for TFLite")
-    parser.add_argument("--context-length", type=int, default=16, help="Context length [default: 16]")
-    parser.add_argument("--embedding-dim", type=int, default=96, help="Embedding dimension [default: 96]")
+    parser.add_argument(
+        "--target",
+        type=str,
+        choices=["openwakeword", "microwakeword"],
+        default=None,
+        help="Target model architecture: 'openwakeword' (80ms, 16x96) or 'microwakeword' (10ms, 128x40)",
+    )
+    parser.add_argument("--context-length", type=int, default=None, help="Context length [default: 16 for openwakeword, 128 for microwakeword]")
+    parser.add_argument("--embedding-dim", type=int, default=None, help="Feature dimension [default: 96 for openwakeword, 40 for microwakeword]")
     parser.add_argument("--layer-size", type=int, default=64, help="Hidden layer size [default: 64]")
     args = parser.parse_args()
 
@@ -481,6 +488,33 @@ def main():
     # Handle .pt input
     if args.pt:
         pt_path = Path(args.pt).resolve()
+        meta = {}
+        meta_path = pt_path.with_suffix(".json")
+        if meta_path.exists():
+            try:
+                import json
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    meta = json.load(mf)
+            except Exception:
+                pass
+
+        resolved_target = args.target or meta.get("target") or "openwakeword"
+        if args.context_length is not None:
+            ctx_len = args.context_length
+        elif "context_length" in meta:
+            ctx_len = int(meta["context_length"])
+        else:
+            ctx_len = 128 if resolved_target == "microwakeword" else 16
+
+        if args.embedding_dim is not None:
+            emb_dim = args.embedding_dim
+        elif "embedding_dim" in meta:
+            emb_dim = int(meta["embedding_dim"])
+        else:
+            emb_dim = 40 if resolved_target == "microwakeword" else 96
+
+        layer_sz = args.layer_size
+
         # Resolve target format
         do_onnx = True
         do_tflite = True
@@ -507,9 +541,9 @@ def main():
             ok = reexport_onnx_from_checkpoint(
                 pt_path=pt_path,
                 output_path=out_onnx,
-                context_length=args.context_length,
-                embedding_dim=args.embedding_dim,
-                layer_size=args.layer_size,
+                context_length=ctx_len,
+                embedding_dim=emb_dim,
+                layer_size=layer_sz,
             )
             success = success and ok
 
@@ -518,9 +552,9 @@ def main():
             ok = reexport_tflite_from_checkpoint(
                 pt_path=pt_path,
                 output_path=out_tflite,
-                context_length=args.context_length,
-                embedding_dim=args.embedding_dim,
-                layer_size=args.layer_size,
+                context_length=ctx_len,
+                embedding_dim=emb_dim,
+                layer_size=layer_sz,
                 quantize=args.quantize,
             )
             success = success and ok

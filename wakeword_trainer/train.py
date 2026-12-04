@@ -59,11 +59,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger("train_wakeword")
 
-# Constants aligned with openWakeWord and wyoming-wakeword
-CHUNK_SAMPLES = 1280       # 80ms frame (16000 * 0.08)
+# Constants aligned with openWakeWord (80ms) and wyoming-wakeword
+SAMPLE_RATE = 16000
+CHUNK_SAMPLES = 1280       # openWakeWord 80ms frame (16000 * 0.08)
 MEL_HISTORY_FRAMES = 76    # History frames required by embedding model
 EMBEDDING_DIM = 96         # Speech embedding vector dimension
-DEFAULT_CONTEXT_LEN = 16   # Context window frames (16 * 80ms = 1.28s)
+DEFAULT_CONTEXT_LEN = 16   # openWakeWord context window frames (16 * 80ms = 1.28s)
+
+# Constants aligned with microWakeWord (10ms)
+MICRO_STEP_SAMPLES = 160   # microWakeWord 10ms frame step (16000 * 0.01)
+MICRO_WIN_SAMPLES = 480    # microWakeWord 30ms STFT analysis window (16000 * 0.03)
+MICRO_N_FFT = 512          # FFT size for 30ms window at 16kHz
+MICRO_FEATURE_DIM = 40     # microWakeWord 40-bin mel-spectrogram feature dimension
+MICRO_CONTEXT_LEN = 128    # microWakeWord context window frames (128 * 10ms = 1.28s)
 
 
 # ==============================================================================
@@ -223,6 +231,92 @@ class FeatureExtractor:
         return np.array(embeddings, dtype=np.float32)
 
 
+class MicroFeatureExtractor:
+    """
+    10ms-step 40-bin log-mel spectrogram feature extractor for microWakeWord.
+    Uses a 30ms (480 samples) Hann analysis window and 10ms (160 samples) hop at 16kHz.
+    """
+
+    def __init__(
+        self,
+        sample_rate: int = SAMPLE_RATE,
+        win_samples: int = MICRO_WIN_SAMPLES,
+        step_samples: int = MICRO_STEP_SAMPLES,
+        n_fft: int = MICRO_N_FFT,
+        n_mels: int = MICRO_FEATURE_DIM,
+        f_min: float = 125.0,
+        f_max: float = 7500.0,
+    ) -> None:
+        self.sample_rate = sample_rate
+        self.win_samples = win_samples
+        self.step_samples = step_samples
+        self.n_fft = n_fft
+        self.n_mels = n_mels
+        self.backend = "numpy"
+        self.actual_device = "CPU (10ms Mel)"
+        self.window = np.hanning(win_samples).astype(np.float32)
+        self.mel_fb = self._build_mel_filterbank(sample_rate, n_fft, n_mels, f_min, f_max)
+
+    @staticmethod
+    def _build_mel_filterbank(
+        sample_rate: int, n_fft: int, n_mels: int, f_min: float, f_max: float
+    ) -> np.ndarray:
+        def hz_to_mel(hz: np.ndarray) -> np.ndarray:
+            return 2595.0 * np.log10(1.0 + hz / 700.0)
+
+        def mel_to_hz(mel: np.ndarray) -> np.ndarray:
+            return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+        mel_points = np.linspace(hz_to_mel(np.array(f_min)), hz_to_mel(np.array(f_max)), n_mels + 2)
+        hz_points = mel_to_hz(mel_points)
+        bin_points = np.floor((n_fft + 1) * hz_points / sample_rate).astype(int)
+
+        n_freqs = n_fft // 2 + 1
+        fb = np.zeros((n_mels, n_freqs), dtype=np.float32)
+        for m in range(1, n_mels + 1):
+            f_left, f_center, f_right = bin_points[m - 1], bin_points[m], bin_points[m + 1]
+            if f_center > f_left:
+                for k in range(f_left, min(f_center, n_freqs)):
+                    fb[m - 1, k] = (k - f_left) / (f_center - f_left)
+            if f_right > f_center:
+                for k in range(f_center, min(f_right, n_freqs)):
+                    fb[m - 1, k] = (f_right - k) / (f_right - f_center)
+        return fb
+
+    def extract_features_from_audio(self, audio_16k: np.ndarray) -> np.ndarray:
+        """
+        Extract 40-dimensional log-mel spectrogram frames at 10ms (160 samples) step.
+        Returns shape (num_frames, 40) as float32.
+        """
+        if len(audio_16k) == 0:
+            return np.empty((0, self.n_mels), dtype=np.float32)
+
+        audio = np.asarray(audio_16k, dtype=np.float32)
+        # Pad with 0.5s lead-in silence and 0.2s trailing silence to match streaming context
+        lead_samples = int(0.5 * self.sample_rate)
+        tail_samples = int(0.2 * self.sample_rate)
+        padded = np.pad(audio, (lead_samples, tail_samples), mode="constant")
+
+        if len(padded) < self.win_samples:
+            padded = np.pad(padded, (0, self.win_samples - len(padded)), mode="constant")
+
+        num_frames = 1 + (len(padded) - self.win_samples) // self.step_samples
+        if num_frames <= 0:
+            return np.empty((0, self.n_mels), dtype=np.float32)
+
+        # Vectorized framing via stride_tricks
+        strides = (padded.strides[0] * self.step_samples, padded.strides[0])
+        frames = np.lib.stride_tricks.as_strided(
+            padded, shape=(num_frames, self.win_samples), strides=strides
+        )
+        windowed = frames * self.window[None, :]
+        spec = np.fft.rfft(windowed, n=self.n_fft, axis=1)
+        power_spec = (np.abs(spec) ** 2).astype(np.float32)
+        mel_energy = np.dot(power_spec, self.mel_fb.T)
+        log_mel = np.log(np.maximum(mel_energy, 1e-6)).astype(np.float32)
+        return log_mel
+
+
 # ==============================================================================
 # NPU-Optimized Neural Network Model (PyTorch)
 # ==============================================================================
@@ -275,6 +369,7 @@ class WakeWordDataset(Dataset):
         context_len: int = 16,
         embedding_dim: int = 96,
         samples_per_epoch: int = 50000,
+        neg_stride: int = 1,
     ) -> None:
         self.context_len = context_len
         self.embedding_dim = embedding_dim
@@ -292,9 +387,10 @@ class WakeWordDataset(Dataset):
                 self.pos_windows.append(padded)
 
         self.neg_windows = []
+        step = max(1, int(neg_stride))
         for feat in negative_features:
             if len(feat) >= context_len:
-                for i in range(len(feat) - context_len + 1):
+                for i in range(0, len(feat) - context_len + 1, step):
                     self.neg_windows.append(feat[i : i + context_len])
             elif len(feat) > 0:
                 pad_len = context_len - len(feat)
@@ -461,6 +557,7 @@ def evaluate_model(
     context_len: int = 16,
     embedding_dim: int = 96,
     cutoff: float = 0.5,
+    frame_sec: float = 0.08,
 ) -> Tuple[float, float, float]:
     """
     Evaluate:
@@ -529,7 +626,7 @@ def evaluate_model(
     if val_neg_mmap is not None and len(val_neg_mmap) > 0:
         if val_neg_mmap.ndim == 3:
             total_windows = len(val_neg_mmap)
-            total_hours = (total_windows * 0.08) / 3600.0
+            total_hours = (total_windows * frame_sec) / 3600.0
             stride = 4
             with torch.no_grad():
                 for i in range(0, total_windows, stride):
@@ -546,7 +643,7 @@ def evaluate_model(
 
         elif val_neg_mmap.ndim == 2 and len(val_neg_mmap) > context_len:
             total_frames = len(val_neg_mmap)
-            total_hours = (total_frames * 0.08) / 3600.0
+            total_hours = (total_frames * frame_sec) / 3600.0
             stride = 4
             with torch.no_grad():
                 for i in range(0, total_frames - context_len, stride):
@@ -889,6 +986,8 @@ def save_model_artifacts(
     export_onnx: bool = True,
     export_tflite: bool = True,
     quantize: bool = False,
+    target: str = "openwakeword",
+    frame_ms: int = 80,
 ) -> Tuple[Path, Optional[Path], Optional[Path], Path]:
     """Save PyTorch weights (.pt), export static ONNX model, and export TFLite model."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -938,7 +1037,9 @@ def save_model_artifacts(
     lang = cfg.get("wakeword", {}).get("language", "zh")
     metadata = {
         "model_name": model_name,
-        "model_type": "openWakeWord_DNN_NPU",
+        "target": target,
+        "window_ms": frame_ms,
+        "model_type": "microWakeWord_DNN_10ms" if target == "microwakeword" else "openWakeWord_DNN_NPU",
         "onnx_file": f"{model_name}.onnx" if onnx_ok else None,
         "tflite_file": f"{model_name}.tflite" if tflite_ok else None,
         "tflite_int8_file": f"{model_name}_int8.tflite" if tflite_int8_ok else None,
@@ -947,9 +1048,10 @@ def save_model_artifacts(
         "language": lang,
         "context_length": context_length,
         "embedding_dim": embedding_dim,
+        "feature_type": "mel_spectrogram_40" if target == "microwakeword" else "openwakeword_embedding_96",
         "recommended_cutoff": 0.55,
         "recommended_refractory": 2.0,
-        "npu_compatible": True,
+        "npu_compatible": target == "openwakeword",
         "input_shape": [1, context_length, embedding_dim],
         "output_shape": [1, 1],
     }
@@ -1074,6 +1176,13 @@ def main():
         help="Skip data loading and training; directly export TFLite model (microWakeWord / ESPHome) from saved weights (.pt)",
     )
     parser.add_argument(
+        "--target",
+        type=str,
+        choices=["openwakeword", "microwakeword"],
+        default=None,
+        help="Target model type & window: 'openwakeword' (80ms window, 16x96 embeddings) or 'microwakeword' (10ms window, 128x40 mel-spectrogram) [default: from config or openwakeword]",
+    )
+    parser.add_argument(
         "--format",
         type=str,
         choices=["all", "onnx", "tflite"],
@@ -1139,8 +1248,29 @@ def main():
         or "my_wakeword"
     )
 
-    context_length = int(train_cfg.get("context_length", DEFAULT_CONTEXT_LEN))
-    embedding_dim = int(train_cfg.get("embedding_dim", EMBEDDING_DIM))
+    target = str(args.target or train_cfg.get("target") or "openwakeword").lower().strip()
+    if target not in ("openwakeword", "microwakeword"):
+        raise ValueError(f"Unsupported training target '{target}'. Expected 'openwakeword' or 'microwakeword'.")
+
+    if target == "microwakeword":
+        frame_ms = 10
+        frame_sec = 0.01
+        raw_ctx = train_cfg.get("microwakeword_context_length", train_cfg.get("context_length"))
+        context_length = MICRO_CONTEXT_LEN if (raw_ctx is None or int(raw_ctx) == DEFAULT_CONTEXT_LEN) else int(raw_ctx)
+        raw_dim = train_cfg.get("microwakeword_feature_dim", train_cfg.get("embedding_dim"))
+        embedding_dim = MICRO_FEATURE_DIM if (raw_dim is None or int(raw_dim) == EMBEDDING_DIM) else int(raw_dim)
+        artifact_name = model_name if model_name.endswith("_micro") else f"{model_name}_micro"
+        cache_suffix = "_micro_10ms"
+        neg_stride = 4
+    else:
+        frame_ms = 80
+        frame_sec = 0.08
+        context_length = int(train_cfg.get("context_length", DEFAULT_CONTEXT_LEN))
+        embedding_dim = int(train_cfg.get("embedding_dim", EMBEDDING_DIM))
+        artifact_name = model_name
+        cache_suffix = ""
+        neg_stride = 1
+
     layer_size = int(train_cfg.get("layer_size", 64))
     steps = args.steps or int(train_cfg.get("steps", 20000))
     batch_size = args.batch_size or int(train_cfg.get("batch_size", 128))
@@ -1157,7 +1287,7 @@ def main():
 
     output_dir = (base_dir / train_cfg.get("output_dir", "./output")).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    final_onnx_path = output_dir / f"{model_name}.onnx"
+    primary_output_path = output_dir / (f"{artifact_name}.tflite" if target == "microwakeword" else f"{artifact_name}.onnx")
 
     # Pre-flight data diagnostic check mode
     if args.check_data:
@@ -1166,11 +1296,12 @@ def main():
 
     print("======================================================================")
     print(t("train.header_title"))
-    print(t("train.target_model", name=model_name))
-    print(t("train.context_window", window=context_length, sec=context_length * 0.08))
+    print(t("train.target_model", name=artifact_name))
+    print(f"   - Target Format: {target} ({frame_ms}ms window/step, shape [1, {context_length}, {embedding_dim}])")
+    print(t("train.context_window", window=context_length, sec=context_length * frame_sec))
     print(t("train.hyperparams", units=layer_size, steps=steps, batch_size=batch_size))
     print(t("train.training_device", device=str(train_device).upper()))
-    print(t("train.output_path", path=final_onnx_path))
+    print(t("train.output_path", path=primary_output_path))
     print("======================================================================")
 
     # --------------------------------------------------------------------------
@@ -1178,12 +1309,12 @@ def main():
     # --------------------------------------------------------------------------
     is_export_mode = args.export_only or args.export_onnx or args.export_tflite
     if is_export_mode:
-        ckpt_path = Path(args.checkpoint).resolve() if args.checkpoint else output_dir / f"{model_name}.pt"
+        ckpt_path = Path(args.checkpoint).resolve() if args.checkpoint else output_dir / f"{artifact_name}.pt"
         if not ckpt_path.exists():
             logger.error("Checkpoint file not found: %s. Cannot perform export without saved weights (.pt).", ckpt_path)
             sys.exit(1)
 
-        do_onnx = True
+        do_onnx = (target == "openwakeword")
         do_tflite = True
 
         if args.export_tflite and not args.export_onnx and not args.export_only:
@@ -1212,20 +1343,25 @@ def main():
         save_model_artifacts(
             model=model,
             output_dir=output_dir,
-            model_name=model_name,
+            model_name=artifact_name,
             cfg=cfg,
             context_length=context_length,
             embedding_dim=embedding_dim,
             opset=opset,
             export_onnx=do_onnx,
             export_tflite=do_tflite,
-            quantize=args.quantize,
+            quantize=args.quantize or (target == "microwakeword"),
+            target=target,
+            frame_ms=frame_ms,
         )
         return
 
     # 1. Initialize feature extractor
-    models_dir = (base_dir / "lib" / "models").resolve()
-    extractor = FeatureExtractor(models_dir=models_dir, requested_device=feat_dev_req)
+    if target == "microwakeword":
+        extractor = MicroFeatureExtractor(n_mels=embedding_dim)
+    else:
+        models_dir = (base_dir / "lib" / "models").resolve()
+        extractor = FeatureExtractor(models_dir=models_dir, requested_device=feat_dev_req)
     print(t("train.feature_device", device=f"{extractor.backend.upper()} [{extractor.actual_device}]"))
 
     # 2. Extract and load positive and hard negative features
@@ -1246,22 +1382,34 @@ def main():
     pos_features = extract_and_cache_features(
         audio_dir=aug_pos_dir,
         extractor=extractor,
-        cache_path=cache_dir / "pos_feats.npy",
+        cache_path=cache_dir / f"pos_feats{cache_suffix}.npy",
         desc="positive",
         force_recompute=args.recompute_features,
     )
     neg_features = extract_and_cache_features(
         audio_dir=aug_neg_dir,
         extractor=extractor,
-        cache_path=cache_dir / "neg_feats.npy",
+        cache_path=cache_dir / f"neg_feats{cache_suffix}.npy",
         desc="negative",
         force_recompute=args.recompute_features,
     ) if (aug_neg_dir.exists() and len(aug_neg_files) > 0) else []
 
-    # 3. Memory map ACAV100M negative features
+    # In microWakeWord (10ms) mode, if no hard negatives were found, fall back to ESC-50 / noise WAVs
+    if target == "microwakeword" and len(neg_features) == 0:
+        noise_dir = data_dir / "noise"
+        if noise_dir.exists() and len(find_wav_files(noise_dir)) > 0:
+            neg_features = extract_and_cache_features(
+                audio_dir=noise_dir,
+                extractor=extractor,
+                cache_path=cache_dir / f"noise_feats{cache_suffix}.npy",
+                desc="noise_negative",
+                force_recompute=args.recompute_features,
+            )
+
+    # 3. Memory map ACAV100M negative features (only compatible with 80ms openWakeWord 96-dim embeddings)
     acav_path = data_dir / "negative_features" / "openwakeword_features_ACAV100M_2000_hrs_16bit.npy"
     acav_mmap = None
-    if acav_path.exists():
+    if target == "openwakeword" and acav_path.exists():
         try:
             logger.info(t("train.acav_loading", name=acav_path.name))
             acav_mmap = np.load(str(acav_path), mmap_mode="r")
@@ -1269,11 +1417,13 @@ def main():
             logger.info("  -> ACAV100M array shape: %s, dtype: %s", acav_mmap.shape, acav_mmap.dtype)
         except Exception as e:
             logger.warning(t("train.acav_failed", error=str(e)))
+    elif target == "microwakeword":
+        logger.info("microWakeWord (10ms mel) mode: skipping 80ms 96-dim ACAV100M embedding cache; using 10ms negative audio features.")
 
-    # 4. Load validation set features
+    # 4. Load validation set features (only compatible with 80ms openWakeWord 96-dim embeddings)
     val_path = data_dir / "negative_features" / "validation_set_features.npy"
     val_mmap = None
-    if val_path.exists():
+    if target == "openwakeword" and val_path.exists():
         try:
             val_mmap = np.load(str(val_path), mmap_mode="r")
             logger.info(t("train.validation_loaded", count=len(val_mmap)))
@@ -1289,6 +1439,7 @@ def main():
         context_len=context_length,
         embedding_dim=embedding_dim,
         samples_per_epoch=steps * batch_size,
+        neg_stride=neg_stride,
     )
 
     print("----------------------------------------------------------------------")
@@ -1371,6 +1522,7 @@ def main():
                 context_len=context_length,
                 embedding_dim=embedding_dim,
                 cutoff=0.5,
+                frame_sec=frame_sec,
             )
             print(f"\n  {t('train.val_stats', step=step, recall=recall * 100, hard_neg=hard_neg_rejection * 100, faph=faph)}")
             model.train()
@@ -1379,18 +1531,22 @@ def main():
     elapsed = time.time() - start_time
     logger.info(t("train.training_complete", elapsed=elapsed))
 
-    # 7. Save weights, export NPU static ONNX model & microWakeWord TFLite model, and write metadata
+    # 7. Save weights and export target model artifacts
+    export_onnx = (target == "openwakeword")
+    export_tflite = True
     save_model_artifacts(
         model=model,
         output_dir=output_dir,
-        model_name=model_name,
+        model_name=artifact_name,
         cfg=cfg,
         context_length=context_length,
         embedding_dim=embedding_dim,
         opset=opset,
-        export_onnx=True,
-        export_tflite=True,
-        quantize=args.quantize,
+        export_onnx=export_onnx,
+        export_tflite=export_tflite,
+        quantize=args.quantize or (target == "microwakeword"),
+        target=target,
+        frame_ms=frame_ms,
     )
 
 

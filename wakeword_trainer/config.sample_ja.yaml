@@ -122,6 +122,10 @@ training:
   # 特徴抽出推論デバイス: "auto", "CPU", または "GPU" (OpenVINO Intel GPU)
   feature_device: "auto"
 
+  # ターゲットモデル形式とウィンドウ幅:
+  #   "openwakeword"  -> 80ms ウィンドウ (16x96 音声埋め込み), ONNX + TFLite を出力
+  #   "microwakeword" -> 10ms ウィンドウ (128x40 Mel スペクトログラム), TFLite / INT8 TFLite を出力
+  target: "openwakeword"
   model_type: "dnn"
   context_length: 16
   embedding_dim: 96

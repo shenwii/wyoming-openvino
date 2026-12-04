@@ -147,10 +147,14 @@ training:
   # Feature extraction inference device: "auto", "CPU", or "GPU" (Intel GPU via OpenVINO)
   feature_device: "auto"
 
-  # Model architecture hyperparameters (fully aligned with openWakeWord specification)
+  # Model architecture hyperparameters
+  # Target model format & window step:
+  #   "openwakeword"  -> 80ms window (16x96 speech embeddings), exports ONNX (Intel NPU / Wyoming) + TFLite
+  #   "microwakeword" -> 10ms window (128x40 mel-spectrogram), exports TFLite / INT8 TFLite (ESPHome)
+  target: "openwakeword"
   model_type: "dnn"
-  context_length: 16          # History frame window (16 frames * 80ms = 1.28 seconds)
-  embedding_dim: 96           # Feature embedding dimension (openWakeWord standard 96)
+  context_length: 16          # History frame window (openwakeword: 16 * 80ms = 1.28s; microwakeword auto-uses 128 * 10ms = 1.28s)
+  embedding_dim: 96           # Feature dimension (openwakeword: 96 embeddings; microwakeword auto-uses 40 mel bins)
   layer_size: 64              # Hidden layer size (recommended: 32, 64, or 128)
 
   # Optimizer & training steps

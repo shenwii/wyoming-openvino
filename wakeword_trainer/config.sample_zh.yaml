@@ -153,10 +153,14 @@ training:
   # 特征提取推理设备: "auto", "CPU", 或 "GPU" (OpenVINO Intel GPU)
   feature_device: "auto"
 
-  # 模型结构超参数 (与 openWakeWord 标准特征流无缝对齐)
+  # 模型结构与训练目标配置
+  # 目标模型类型与窗口步长:
+  #   "openwakeword"  -> 80ms 窗口 (16x96 语音嵌入特征), 导出 ONNX (Intel NPU / Wyoming) + TFLite
+  #   "microwakeword" -> 10ms 窗口 (128x40 Mel 频谱特征), 导出 TFLite / INT8 TFLite (ESPHome)
+  target: "openwakeword"
   model_type: "dnn"
-  context_length: 16          # 历史帧窗口数 (16帧 * 80ms = 1.28 秒)
-  embedding_dim: 96           # 特征嵌入维度 (openWakeWord 固定为 96)
+  context_length: 16          # 历史帧窗口数 (openwakeword: 16 * 80ms = 1.28秒; microwakeword 自动使用 128 * 10ms = 1.28秒)
+  embedding_dim: 96           # 特征维度 (openwakeword: 96维嵌入; microwakeword 自动使用 40维 Mel 频谱)
   layer_size: 64              # 全连接层隐藏单元数 (推荐 32, 64 或 128)
 
   # 优化器与训练步数

@@ -116,6 +116,10 @@ training:
   # 특징 추출 추론 장치: "auto", "CPU", 또는 "GPU" (OpenVINO Intel GPU)
   feature_device: "auto"
 
+  # 타겟 모델 형식 및 윈도우 크기:
+  #   "openwakeword"  -> 80ms 윈도우 (16x96 음성 임베딩), ONNX + TFLite 출력
+  #   "microwakeword" -> 10ms 윈도우 (128x40 Mel 스펙트로그램), TFLite / INT8 TFLite 출력
+  target: "openwakeword"
   model_type: "dnn"
   context_length: 16
   embedding_dim: 96

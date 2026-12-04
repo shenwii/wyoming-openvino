@@ -65,6 +65,12 @@ def main():
         default="all",
         help="Specify single pipeline stage to execute [default: all]",
     )
+    parser.add_argument(
+        "--target",
+        choices=["openwakeword", "microwakeword"],
+        default=None,
+        help="Target model architecture & window: 'openwakeword' (80ms) or 'microwakeword' (10ms) [default: from config or openwakeword]",
+    )
     parser.add_argument("--quick-mode", action="store_true", help="Enable quick testing mode")
     args = parser.parse_args()
 
@@ -85,6 +91,8 @@ def main():
     print("🚀 Wyoming / openWakeWord NPU Pipeline Runner")
     print(f"   - Config file: {cfg_file}")
     print(f"   - Mode: {args.step.upper()}")
+    if args.target:
+        print(f"   - Target: {args.target} ({'10ms' if args.target == 'microwakeword' else '80ms'} window)")
     print(f"   - Quick mode: {'ON' if args.quick_mode else 'OFF'}")
     print("======================================================================")
 
@@ -128,12 +136,14 @@ def main():
             logger.error("Audio augmentation failed. Aborting pipeline.")
             sys.exit(1)
 
-    # 5. Model training & NPU-optimized ONNX export
+    # 5. Model training & export
     if "train" in steps_to_run:
         cmd = [py_exe, str(base_dir / "train.py"), "--config", str(cfg_file)]
+        if args.target:
+            cmd.extend(["--target", args.target])
         if args.quick_mode:
             cmd.extend(["--steps", "500", "--batch-size", "32"])
-        ok = run_command(cmd, "Step 5: Classifier training & Intel NPU-optimized ONNX export")
+        ok = run_command(cmd, "Step 5: Classifier training & model export")
         if not ok:
             logger.error("Model training failed.")
             sys.exit(1)
