@@ -71,7 +71,8 @@ MICRO_STEP_SAMPLES = 160   # microWakeWord 10ms frame step (16000 * 0.01)
 MICRO_WIN_SAMPLES = 480    # microWakeWord 30ms STFT analysis window (16000 * 0.03)
 MICRO_N_FFT = 512          # FFT size for 30ms window at 16kHz
 MICRO_FEATURE_DIM = 40     # microWakeWord 40-bin mel-spectrogram feature dimension
-MICRO_CONTEXT_LEN = 128    # microWakeWord context window frames (128 * 10ms = 1.28s)
+MICRO_STRIDE = 3           # microWakeWord streaming step stride (3 * 10ms = 30ms per inference)
+MICRO_CONTEXT_LEN = 126    # microWakeWord context window frames (126 * 10ms = 1.26s, divisible by stride=3)
 
 
 # ==============================================================================
@@ -233,8 +234,9 @@ class FeatureExtractor:
 
 class MicroFeatureExtractor:
     """
-    10ms-step 40-bin log-mel spectrogram feature extractor for microWakeWord.
-    Uses a 30ms (480 samples) Hann analysis window and 10ms (160 samples) hop at 16kHz.
+    10ms-step 40-bin feature extractor for ESPHome microWakeWord.
+    Uses `pymicro_features` (TFLite Micro frontend) when available for exact ESP32 parity;
+    otherwise falls back to a 30ms-window / 10ms-step numpy 40-bin log-mel spectrogram.
     """
 
     def __init__(
@@ -252,10 +254,21 @@ class MicroFeatureExtractor:
         self.step_samples = step_samples
         self.n_fft = n_fft
         self.n_mels = n_mels
-        self.backend = "numpy"
-        self.actual_device = "CPU (10ms Mel)"
-        self.window = np.hanning(win_samples).astype(np.float32)
-        self.mel_fb = self._build_mel_filterbank(sample_rate, n_fft, n_mels, f_min, f_max)
+        self._has_pymicro = False
+        try:
+            from pymicro_features import MicroFrontend  # noqa: F401
+            self._has_pymicro = True
+            self.backend = "pymicro_features"
+            self.actual_device = "CPU (ESP32 MicroFrontend 10ms)"
+        except ImportError:
+            logger.warning(
+                "pymicro_features not installed; using numpy 40-bin log-mel fallback. "
+                "For best ESP32 microWakeWord accuracy, install: pip install pymicro-features"
+            )
+            self.backend = "numpy"
+            self.actual_device = "CPU (10ms Mel Fallback)"
+            self.window = np.hanning(win_samples).astype(np.float32)
+            self.mel_fb = self._build_mel_filterbank(sample_rate, n_fft, n_mels, f_min, f_max)
 
     @staticmethod
     def _build_mel_filterbank(
@@ -285,7 +298,7 @@ class MicroFeatureExtractor:
 
     def extract_features_from_audio(self, audio_16k: np.ndarray) -> np.ndarray:
         """
-        Extract 40-dimensional log-mel spectrogram frames at 10ms (160 samples) step.
+        Extract 40-dimensional features at 10ms (160 samples) step.
         Returns shape (num_frames, 40) as float32.
         """
         if len(audio_16k) == 0:
@@ -296,6 +309,27 @@ class MicroFeatureExtractor:
         lead_samples = int(0.5 * self.sample_rate)
         tail_samples = int(0.2 * self.sample_rate)
         padded = np.pad(audio, (lead_samples, tail_samples), mode="constant")
+
+        if self._has_pymicro:
+            from pymicro_features import MicroFrontend
+
+            frontend = MicroFrontend()
+            pcm16 = np.clip(padded * 32768.0, -32768, 32767).astype(np.int16)
+            pcm_bytes = pcm16.tobytes()
+            features = []
+            idx = 0
+            total_bytes = len(pcm_bytes)
+            while idx < total_bytes:
+                output = frontend.process_samples(pcm_bytes[idx:])
+                if output.samples_read == 0:
+                    break
+                idx += output.samples_read * 2  # int16 = 2 bytes per sample
+                if output.features:
+                    # microWakeWord scales uint16 micro_frontend features by 0.0390625 (1/25.6)
+                    features.append(np.array(output.features, dtype=np.float32) * 0.0390625)
+            if not features:
+                return np.empty((0, self.n_mels), dtype=np.float32)
+            return np.array(features, dtype=np.float32)
 
         if len(padded) < self.win_samples:
             padded = np.pad(padded, (0, self.win_samples - len(padded)), mode="constant")
@@ -353,6 +387,64 @@ class NPUOptimizedWakeWordDNN(nn.Module):
         h = self.drop2(self.relu2(self.fc2(h)))
         out = self.sigmoid(self.out_fc(h))
         return out
+
+
+class MicroStreamingWakeWordCNN(nn.Module):
+    """
+    Ultra-lightweight causal depthwise-separable 1D CNN for ESP32 / ESPHome microWakeWord.
+    - Trained on [B, context_length, 40] (e.g. 126 * 10ms = 1.26s)
+    - Exported as a stateful streaming TFLite model [1, 3, 40] -> [1, 1] (~25-40 KB INT8)
+      with VAR_HANDLE state tensors, matching ESPHome micro_wake_word requirements.
+    """
+
+    DILATIONS = (1, 2, 4, 4)
+    KERNEL_SIZE = 5
+
+    def __init__(
+        self,
+        context_length: int = MICRO_CONTEXT_LEN,
+        feature_dim: int = MICRO_FEATURE_DIM,
+        channels: int = 32,
+        stride: int = MICRO_STRIDE,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.context_length = context_length
+        self.embedding_dim = feature_dim
+        self.channels = channels
+        self.stride = stride
+
+        # Strided stem: compresses every `stride` (3 = 30ms) 10ms frames into 1 step
+        self.stem = nn.Conv1d(feature_dim, channels, kernel_size=stride, stride=stride, padding=0)
+        self.stem_relu = nn.ReLU()
+
+        self.dw_blocks = nn.ModuleList()
+        self.pw_blocks = nn.ModuleList()
+        for d in self.DILATIONS:
+            self.dw_blocks.append(
+                nn.Conv1d(channels, channels, kernel_size=self.KERNEL_SIZE, dilation=d, groups=channels, padding=0)
+            )
+            self.pw_blocks.append(nn.Conv1d(channels, channels, kernel_size=1))
+
+        self.relu = nn.ReLU()
+        self.drop = nn.Dropout(dropout)
+        self.out_fc = nn.Linear(channels, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, T, F] -> [B, F, T]
+        h = x.transpose(1, 2)
+        h = self.stem_relu(self.stem(h))
+
+        for dw, pw, d in zip(self.dw_blocks, self.pw_blocks, self.DILATIONS):
+            left_pad = (self.KERNEL_SIZE - 1) * d
+            h_pad = torch.nn.functional.pad(h, (left_pad, 0))
+            res = self.relu(pw(dw(h_pad)))
+            h = h + res
+
+        # Classify on the final causal frame (full receptive field over the wakeword window)
+        last_step = self.drop(h[:, :, -1])
+        return self.sigmoid(self.out_fc(last_step))
 
 
 # ==============================================================================
@@ -975,6 +1067,170 @@ def export_tflite_model(
     return False
 
 
+def export_micro_streaming_tflite(
+    model: "MicroStreamingWakeWordCNN",
+    output_tflite_path: Path,
+    quantize: bool = True,
+    representative_samples: Optional[List[np.ndarray]] = None,
+) -> bool:
+    """
+    Export MicroStreamingWakeWordCNN to a stateful streaming TFLite model ([1, 3, 40] -> [1, 1])
+    with VAR_HANDLE state tensors and full-integer INT8 input / UINT8 output quantization
+    for ESP32 / ESPHome micro_wake_word.
+    """
+    model.eval()
+    output_tflite_path = Path(output_tflite_path).resolve()
+    output_tflite_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_tflite = output_tflite_path.with_suffix(".tmp.tflite")
+
+    logger.info("Exporting streaming ESP32 microWakeWord TFLite model to %s ...", output_tflite_path.name)
+
+    try:
+        import tensorflow as tf
+
+        os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+        tf.get_logger().setLevel("ERROR")
+    except ImportError:
+        logger.warning(t("train.tflite_dependency_missing"))
+        return False
+
+    try:
+        stride = model.stride
+        feat_dim = model.embedding_dim
+        channels = model.channels
+        dilations = model.DILATIONS
+        k_size = model.KERNEL_SIZE
+
+        # Extract PyTorch weights in TF NHWC layout:
+        # PyTorch Conv1d (out_c, in_c, k) -> TF Conv2d (k, 1, in_c, out_c)
+        stem_w = np.transpose(model.stem.weight.detach().cpu().numpy(), (2, 0, 1))[:, None, :, :]
+        stem_w = np.transpose(stem_w, (0, 1, 3, 2)).astype(np.float32)  # (stride, 1, feat_dim, channels)
+        stem_b = model.stem.bias.detach().cpu().numpy().astype(np.float32)
+
+        dw_weights, dw_biases, pw_weights, pw_biases = [], [], [], []
+        for dw, pw in zip(model.dw_blocks, model.pw_blocks):
+            # PyTorch DW Conv1d (channels, 1, k) -> TF DepthwiseConv2d (k, 1, channels, 1)
+            dw_w = np.transpose(dw.weight.detach().cpu().numpy(), (2, 1, 0))[:, :, :, None]
+            dw_w = np.transpose(dw_w, (0, 1, 2, 3)).astype(np.float32)
+            # Note: shape after transpose(2,1,0) is (k, 1, channels) -> [:, :, :, None] is (k, 1, channels, 1)
+            dw_weights.append(dw_w)
+            dw_biases.append(dw.bias.detach().cpu().numpy().astype(np.float32))
+
+            # PyTorch PW Conv1d (channels, channels, 1) -> TF Conv2d (1, 1, channels, channels)
+            pw_w = np.transpose(pw.weight.detach().cpu().numpy(), (2, 1, 0))[None, :, :, :]
+            pw_w = pw_w.reshape(1, 1, channels, channels).astype(np.float32)
+            pw_weights.append(pw_w)
+            pw_biases.append(pw.bias.detach().cpu().numpy().astype(np.float32))
+
+        out_w = model.out_fc.weight.detach().cpu().numpy().T.astype(np.float32)  # (channels, 1)
+        out_b = model.out_fc.bias.detach().cpu().numpy().astype(np.float32)    # (1,)
+
+        class StreamingMicroModule(tf.Module):
+            def __init__(self):
+                super().__init__()
+                self.stem_w = tf.constant(stem_w)
+                self.stem_b = tf.constant(stem_b)
+                self.dw_w = [tf.constant(w) for w in dw_weights]
+                self.dw_b = [tf.constant(b) for b in dw_biases]
+                self.pw_w = [tf.constant(w) for w in pw_weights]
+                self.pw_b = [tf.constant(b) for b in pw_biases]
+                self.out_w = tf.constant(out_w)
+                self.out_b = tf.constant(out_b)
+                self.states = [
+                    tf.Variable(
+                        tf.zeros([1, (k_size - 1) * d, 1, channels], dtype=tf.float32),
+                        trainable=False,
+                        name=f"stream_state_{idx}",
+                    )
+                    for idx, d in enumerate(dilations)
+                ]
+
+            @tf.function(input_signature=[tf.TensorSpec(shape=[1, stride, feat_dim], dtype=tf.float32, name="input")])
+            def __call__(self, x):
+                # x: [1, stride, feat_dim] -> [1, stride, 1, feat_dim]
+                h = tf.reshape(x, [1, stride, 1, feat_dim])
+                h = tf.nn.conv2d(h, self.stem_w, strides=[1, stride, 1, 1], padding="VALID")
+                h = tf.nn.bias_add(h, self.stem_b)
+                h = tf.nn.relu(h)
+
+                for idx, d in enumerate(dilations):
+                    buf = tf.concat([self.states[idx], h], axis=1)
+                    self.states[idx].assign(buf[:, 1:, :, :])
+                    res = tf.nn.depthwise_conv2d(
+                        buf, self.dw_w[idx], strides=[1, 1, 1, 1], padding="VALID", dilations=[d, 1]
+                    )
+                    res = tf.nn.bias_add(res, self.dw_b[idx])
+                    res = tf.nn.conv2d(res, self.pw_w[idx], strides=[1, 1, 1, 1], padding="VALID")
+                    res = tf.nn.bias_add(res, self.pw_b[idx])
+                    res = tf.nn.relu(res)
+                    h = h + res
+
+                h_flat = tf.reshape(h, [1, channels])
+                logits = tf.linalg.matmul(h_flat, self.out_w) + self.out_b
+                return tf.nn.sigmoid(logits)
+
+        tf_mod = StreamingMicroModule()
+
+        # Verify streaming equivalence against PyTorch full-sequence forward
+        ctx_len = model.context_length
+        test_seq = np.random.uniform(0.0, 20.0, size=(1, ctx_len, feat_dim)).astype(np.float32)
+        with torch.no_grad():
+            py_out = model(torch.from_numpy(test_seq)).cpu().numpy()
+        tf_out = None
+        for t_idx in range(0, ctx_len - stride + 1, stride):
+            chunk = tf.constant(test_seq[:, t_idx : t_idx + stride, :])
+            tf_out = tf_mod(chunk).numpy()
+        np.testing.assert_allclose(py_out, tf_out, rtol=1e-3, atol=1e-3)
+
+        # Reset states before conversion
+        for st in tf_mod.states:
+            st.assign(tf.zeros_like(st))
+
+        concrete_fn = tf_mod.__call__.get_concrete_function()
+        converter = tf.lite.TFLiteConverter.from_concrete_functions([concrete_fn], tf_mod)
+        converter.experimental_enable_resource_variables = True
+
+        if quantize:
+            converter.optimizations = [tf.lite.Optimize.DEFAULT]
+            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+            converter.inference_input_type = tf.int8
+            converter.inference_output_type = tf.uint8
+
+            def representative_dataset():
+                if representative_samples:
+                    count = 0
+                    for feat in representative_samples[:20]:
+                        for i in range(0, len(feat) - stride + 1, stride):
+                            yield [feat[i : i + stride][None, :, :].astype(np.float32)]
+                            count += 1
+                            if count >= 200:
+                                return
+                for _ in range(100):
+                    yield [np.random.uniform(0.0, 26.0, size=(1, stride, feat_dim)).astype(np.float32)]
+
+            converter.representative_dataset = representative_dataset
+        else:
+            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+
+        tflite_bytes = converter.convert()
+        with open(temp_tflite, "wb") as f:
+            f.write(tflite_bytes)
+
+        if output_tflite_path.exists():
+            output_tflite_path.unlink()
+        temp_tflite.rename(output_tflite_path)
+
+        final_size_kb = output_tflite_path.stat().st_size / 1024
+        logger.info(t("train.tflite_export_success", path=output_tflite_path.name, size=final_size_kb))
+        return True
+
+    except Exception as exc:
+        logger.error("Streaming microWakeWord TFLite export failed: %s", exc)
+        if temp_tflite.exists():
+            temp_tflite.unlink()
+        return False
+
+
 def save_model_artifacts(
     model: nn.Module,
     output_dir: Path,
@@ -988,6 +1244,7 @@ def save_model_artifacts(
     quantize: bool = False,
     target: str = "openwakeword",
     frame_ms: int = 80,
+    representative_samples: Optional[List[np.ndarray]] = None,
 ) -> Tuple[Path, Optional[Path], Optional[Path], Path]:
     """Save PyTorch weights (.pt), export static ONNX model, and export TFLite model."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1015,31 +1272,47 @@ def save_model_artifacts(
     tflite_ok = False
     tflite_int8_ok = False
     final_tflite_int8_path = output_dir / f"{model_name}_int8.tflite"
+    is_streaming_micro = isinstance(model, MicroStreamingWakeWordCNN)
     if export_tflite:
-        tflite_ok = export_tflite_model(
-            model=model,
-            output_tflite_path=final_tflite_path,
-            context_length=context_length,
-            embedding_dim=embedding_dim,
-            quantize=False,
-        )
-        if quantize:
-            tflite_int8_ok = export_tflite_model(
+        if is_streaming_micro:
+            tflite_ok = export_micro_streaming_tflite(
                 model=model,
-                output_tflite_path=final_tflite_int8_path,
+                output_tflite_path=final_tflite_path,
+                quantize=False,
+                representative_samples=representative_samples,
+            )
+            if quantize:
+                tflite_int8_ok = export_micro_streaming_tflite(
+                    model=model,
+                    output_tflite_path=final_tflite_int8_path,
+                    quantize=True,
+                    representative_samples=representative_samples,
+                )
+        else:
+            tflite_ok = export_tflite_model(
+                model=model,
+                output_tflite_path=final_tflite_path,
                 context_length=context_length,
                 embedding_dim=embedding_dim,
-                quantize=True,
+                quantize=False,
             )
+            if quantize:
+                tflite_int8_ok = export_tflite_model(
+                    model=model,
+                    output_tflite_path=final_tflite_int8_path,
+                    context_length=context_length,
+                    embedding_dim=embedding_dim,
+                    quantize=True,
+                )
 
-    # 4. Write model metadata JSON
-    phrase = cfg.get("wakeword", {}).get("phrase")
+    # 4. Write model metadata JSON (and ESPHome micro_wake_word v2 manifest for microwakeword target)
+    phrase = cfg.get("wakeword", {}).get("phrase") or model_name
     lang = cfg.get("wakeword", {}).get("language", "zh")
     metadata = {
         "model_name": model_name,
         "target": target,
         "window_ms": frame_ms,
-        "model_type": "microWakeWord_DNN_10ms" if target == "microwakeword" else "openWakeWord_DNN_NPU",
+        "model_type": "microWakeWord_StreamingCNN_10ms" if is_streaming_micro else "openWakeWord_DNN_NPU",
         "onnx_file": f"{model_name}.onnx" if onnx_ok else None,
         "tflite_file": f"{model_name}.tflite" if tflite_ok else None,
         "tflite_int8_file": f"{model_name}_int8.tflite" if tflite_int8_ok else None,
@@ -1048,24 +1321,48 @@ def save_model_artifacts(
         "language": lang,
         "context_length": context_length,
         "embedding_dim": embedding_dim,
-        "feature_type": "mel_spectrogram_40" if target == "microwakeword" else "openwakeword_embedding_96",
+        "feature_type": "micro_frontend_40" if is_streaming_micro else "openwakeword_embedding_96",
         "recommended_cutoff": 0.55,
         "recommended_refractory": 2.0,
         "npu_compatible": target == "openwakeword",
-        "input_shape": [1, context_length, embedding_dim],
+        "input_shape": [1, model.stride, embedding_dim] if is_streaming_micro else [1, context_length, embedding_dim],
         "output_shape": [1, 1],
     }
     with open(info_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
+
+    esphome_manifest_path = None
+    if is_streaming_micro and (tflite_int8_ok or tflite_ok):
+        esphome_manifest_path = output_dir / f"{model_name}_esphome.json"
+        esphome_manifest = {
+            "type": "micro",
+            "wake_word": phrase,
+            "author": "wyoming-openvino",
+            "website": "https://github.com/wyoming-openvino",
+            "model": final_tflite_int8_path.name if tflite_int8_ok else final_tflite_path.name,
+            "trained_languages": [lang],
+            "version": 2,
+            "micro": {
+                "probability_cutoff": 0.55,
+                "sliding_window_size": 5,
+                "feature_step_size": 10,
+                "tensor_arena_size": 30000,
+                "minimum_esphome_version": "2024.7.0",
+            },
+        }
+        with open(esphome_manifest_path, "w", encoding="utf-8") as f:
+            json.dump(esphome_manifest, f, ensure_ascii=False, indent=2)
 
     print("\n======================================================================")
     print(t("train.congrats_title"))
     if onnx_ok:
         print(f"   - ONNX (Intel NPU / OpenVINO): {final_onnx_path}")
     if tflite_ok:
-        print(f"   - TFLite Float32 (openWakeWord / HA): {final_tflite_path}")
+        print(f"   - TFLite Float32: {final_tflite_path}")
     if tflite_int8_ok:
-        print(f"   - TFLite INT8 (microWakeWord / ESPHome): {final_tflite_int8_path}")
+        print(f"   - TFLite INT8 (ESP32 / ESPHome micro_wake_word): {final_tflite_int8_path}")
+    if esphome_manifest_path:
+        print(f"   - ESPHome Manifest JSON: {esphome_manifest_path}")
     print(f"   - PyTorch Weights: {pt_path}")
     print(f"   - Metadata: {info_path}")
     if onnx_ok:
@@ -1257,6 +1554,7 @@ def main():
         frame_sec = 0.01
         raw_ctx = train_cfg.get("microwakeword_context_length", train_cfg.get("context_length"))
         context_length = MICRO_CONTEXT_LEN if (raw_ctx is None or int(raw_ctx) == DEFAULT_CONTEXT_LEN) else int(raw_ctx)
+        context_length = max(MICRO_STRIDE, (context_length // MICRO_STRIDE) * MICRO_STRIDE)
         raw_dim = train_cfg.get("microwakeword_feature_dim", train_cfg.get("embedding_dim"))
         embedding_dim = MICRO_FEATURE_DIM if (raw_dim is None or int(raw_dim) == EMBEDDING_DIM) else int(raw_dim)
         artifact_name = model_name if model_name.endswith("_micro") else f"{model_name}_micro"
@@ -1331,12 +1629,21 @@ def main():
             do_tflite = True
 
         logger.info("Loading weights from %s ...", ckpt_path)
-        model = NPUOptimizedWakeWordDNN(
-            context_length=context_length,
-            embedding_dim=embedding_dim,
-            layer_size=layer_size,
-            dropout=0.0,
-        )
+        if target == "microwakeword":
+            model = MicroStreamingWakeWordCNN(
+                context_length=context_length,
+                feature_dim=embedding_dim,
+                channels=32,
+                stride=MICRO_STRIDE,
+                dropout=0.0,
+            )
+        else:
+            model = NPUOptimizedWakeWordDNN(
+                context_length=context_length,
+                embedding_dim=embedding_dim,
+                layer_size=layer_size,
+                dropout=0.0,
+            )
         state_dict = torch.load(str(ckpt_path), map_location="cpu")
         model.load_state_dict(state_dict)
 
@@ -1466,12 +1773,21 @@ def main():
     )
 
     # 6. Initialize neural network model
-    model = NPUOptimizedWakeWordDNN(
-        context_length=context_length,
-        embedding_dim=embedding_dim,
-        layer_size=layer_size,
-        dropout=dropout,
-    ).to(train_device)
+    if target == "microwakeword":
+        model = MicroStreamingWakeWordCNN(
+            context_length=context_length,
+            feature_dim=embedding_dim,
+            channels=32,
+            stride=MICRO_STRIDE,
+            dropout=dropout,
+        ).to(train_device)
+    else:
+        model = NPUOptimizedWakeWordDNN(
+            context_length=context_length,
+            embedding_dim=embedding_dim,
+            layer_size=layer_size,
+            dropout=dropout,
+        ).to(train_device)
 
     optimizer = optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-5)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps)
@@ -1547,6 +1863,7 @@ def main():
         quantize=args.quantize or (target == "microwakeword"),
         target=target,
         frame_ms=frame_ms,
+        representative_samples=pos_features,
     )
 
 

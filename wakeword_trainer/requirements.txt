@@ -32,3 +32,6 @@ openwakeword>=0.5.1
 
 # TensorFlow (可选，用于导出 microWakeWord / ESPHome 兼容的 .tflite 模型)
 tensorflow>=2.13.0
+
+# ESP32 micro_wake_word 声学前端 (强烈建议在 --target microwakeword 时安装，与 ESP32 特征完全一致)
+pymicro-features>=0.1.0
