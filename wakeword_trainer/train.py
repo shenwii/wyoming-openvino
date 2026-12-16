@@ -397,8 +397,8 @@ class MicroStreamingWakeWordCNN(nn.Module):
       with VAR_HANDLE state tensors, matching ESPHome micro_wake_word requirements.
     """
 
-    DILATIONS = (1, 2, 4, 4)
-    KERNEL_SIZE = 5
+    DILATIONS = (1, 1, 1, 1)
+    KERNEL_SIZE = 9
 
     def __init__(
         self,
@@ -1166,7 +1166,7 @@ def export_micro_streaming_tflite(
                     h = h + res
 
                 h_flat = tf.reshape(h, [1, channels])
-                logits = tf.linalg.matmul(h_flat, self.out_w) + self.out_b
+                logits = tf.nn.bias_add(tf.linalg.matmul(h_flat, self.out_w), self.out_b)
                 return tf.nn.sigmoid(logits)
 
         tf_mod = StreamingMicroModule()
@@ -1186,39 +1186,59 @@ def export_micro_streaming_tflite(
         for st in tf_mod.states:
             st.assign(tf.zeros_like(st))
 
-        concrete_fn = tf_mod.__call__.get_concrete_function()
-        converter = tf.lite.TFLiteConverter.from_concrete_functions([concrete_fn], tf_mod)
-        converter.experimental_enable_resource_variables = True
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_saved_dir:
+            concrete_fn = tf_mod.__call__.get_concrete_function()
+            tf.saved_model.save(tf_mod, tmp_saved_dir, signatures={"serving_default": concrete_fn})
+            converter = tf.lite.TFLiteConverter.from_saved_model(tmp_saved_dir)
+            converter.experimental_enable_resource_variables = True
 
-        if quantize:
-            converter.optimizations = [tf.lite.Optimize.DEFAULT]
-            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
-            converter.inference_input_type = tf.int8
-            converter.inference_output_type = tf.uint8
+            if quantize:
+                converter.optimizations = [tf.lite.Optimize.DEFAULT]
+                converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+                converter.inference_input_type = tf.int8
+                converter.inference_output_type = tf.uint8
 
-            def representative_dataset():
-                if representative_samples:
-                    count = 0
-                    for feat in representative_samples[:20]:
-                        for i in range(0, len(feat) - stride + 1, stride):
-                            yield [feat[i : i + stride][None, :, :].astype(np.float32)]
-                            count += 1
-                            if count >= 200:
-                                return
-                for _ in range(100):
-                    yield [np.random.uniform(0.0, 26.0, size=(1, stride, feat_dim)).astype(np.float32)]
+                def representative_dataset():
+                    if representative_samples:
+                        count = 0
+                        for feat in representative_samples[:20]:
+                            for i in range(0, len(feat) - stride + 1, stride):
+                                yield [feat[i : i + stride][None, :, :].astype(np.float32)]
+                                count += 1
+                                if count >= 200:
+                                    return
+                    for _ in range(100):
+                        yield [np.random.uniform(0.0, 26.0, size=(1, stride, feat_dim)).astype(np.float32)]
 
-            converter.representative_dataset = representative_dataset
-        else:
-            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+                converter.representative_dataset = representative_dataset
+            else:
+                converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
 
-        tflite_bytes = converter.convert()
+            tflite_bytes = converter.convert()
         with open(temp_tflite, "wb") as f:
             f.write(tflite_bytes)
 
         if output_tflite_path.exists():
             output_tflite_path.unlink()
         temp_tflite.rename(output_tflite_path)
+
+        # Inspect exported TFLite ops and tensor signatures for ESPHome diagnostics
+        try:
+            interp = tf.lite.Interpreter(model_path=str(output_tflite_path))
+            inp_det = interp.get_input_details()[0]
+            out_det = interp.get_output_details()[0]
+            ops_used = sorted({op.get("op_name", "?") for op in interp._get_ops_details()})
+            logger.info(
+                "TFLite details -> input: %s (%s), output: %s (%s), ops: %s",
+                inp_det["shape"].tolist(),
+                inp_det["dtype"].__name__,
+                out_det["shape"].tolist(),
+                out_det["dtype"].__name__,
+                ops_used,
+            )
+        except Exception:
+            pass
 
         final_size_kb = output_tflite_path.stat().st_size / 1024
         logger.info(t("train.tflite_export_success", path=output_tflite_path.name, size=final_size_kb))
@@ -1346,7 +1366,7 @@ def save_model_artifacts(
                 "probability_cutoff": 0.55,
                 "sliding_window_size": 5,
                 "feature_step_size": 10,
-                "tensor_arena_size": 30000,
+                "tensor_arena_size": 65536,
                 "minimum_esphome_version": "2024.7.0",
             },
         }
