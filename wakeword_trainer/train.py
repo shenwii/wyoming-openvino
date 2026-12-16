@@ -439,8 +439,7 @@ class MicroStreamingWakeWordCNN(nn.Module):
         for dw, pw, d in zip(self.dw_blocks, self.pw_blocks, self.DILATIONS):
             left_pad = (self.KERNEL_SIZE - 1) * d
             h_pad = torch.nn.functional.pad(h, (left_pad, 0))
-            res = self.relu(pw(dw(h_pad)))
-            h = h + res
+            h = self.relu(pw(dw(h_pad)))
 
         # Classify on the final causal frame (full receptive field over the wakeword window)
         last_step = self.drop(h[:, :, -1])
@@ -1128,14 +1127,47 @@ def export_micro_streaming_tflite(
         class StreamingMicroModule(tf.Module):
             def __init__(self):
                 super().__init__()
-                self.stem_w = tf.constant(stem_w)
-                self.stem_b = tf.constant(stem_b)
-                self.dw_w = [tf.constant(w) for w in dw_weights]
-                self.dw_b = [tf.constant(b) for b in dw_biases]
-                self.pw_w = [tf.constant(w) for w in pw_weights]
-                self.pw_b = [tf.constant(b) for b in pw_biases]
-                self.out_w = tf.constant(out_w)
-                self.out_b = tf.constant(out_b)
+                self.stem_conv = tf.keras.layers.Conv2D(
+                    filters=channels,
+                    kernel_size=(stride, 1),
+                    strides=(stride, 1),
+                    padding="valid",
+                    activation="relu",
+                    use_bias=True,
+                )
+                self.stem_conv.build((1, stride, 1, feat_dim))
+                self.stem_conv.set_weights([stem_w, stem_b])
+
+                self.dw_convs = []
+                self.pw_convs = []
+                for idx, d in enumerate(dilations):
+                    dw_layer = tf.keras.layers.DepthwiseConv2D(
+                        kernel_size=(k_size, 1),
+                        strides=(1, 1),
+                        padding="valid",
+                        dilation_rate=(d, 1),
+                        use_bias=True,
+                    )
+                    dw_layer.build((1, (k_size - 1) * d + 1, 1, channels))
+                    dw_layer.set_weights([dw_weights[idx], dw_biases[idx]])
+                    self.dw_convs.append(dw_layer)
+
+                    pw_layer = tf.keras.layers.Conv2D(
+                        filters=channels,
+                        kernel_size=(1, 1),
+                        strides=(1, 1),
+                        padding="valid",
+                        activation="relu",
+                        use_bias=True,
+                    )
+                    pw_layer.build((1, 1, 1, channels))
+                    pw_layer.set_weights([pw_weights[idx], pw_biases[idx]])
+                    self.pw_convs.append(pw_layer)
+
+                self.head_dense = tf.keras.layers.Dense(1, activation="sigmoid", use_bias=True)
+                self.head_dense.build((1, channels))
+                self.head_dense.set_weights([out_w, out_b])
+
                 self.states = [
                     tf.Variable(
                         tf.zeros([1, (k_size - 1) * d, 1, channels], dtype=tf.float32),
@@ -1145,29 +1177,20 @@ def export_micro_streaming_tflite(
                     for idx, d in enumerate(dilations)
                 ]
 
-            @tf.function(input_signature=[tf.TensorSpec(shape=[1, stride, feat_dim], dtype=tf.float32, name="input")])
+            @tf.function(input_signature=[tf.TensorSpec(shape=[1, stride, feat_dim], dtype=tf.float32, name="inputs")])
             def __call__(self, x):
                 # x: [1, stride, feat_dim] -> [1, stride, 1, feat_dim]
                 h = tf.reshape(x, [1, stride, 1, feat_dim])
-                h = tf.nn.conv2d(h, self.stem_w, strides=[1, stride, 1, 1], padding="VALID")
-                h = tf.nn.bias_add(h, self.stem_b)
-                h = tf.nn.relu(h)
+                h = self.stem_conv(h)
 
-                for idx, d in enumerate(dilations):
+                for idx in range(len(dilations)):
                     buf = tf.concat([self.states[idx], h], axis=1)
                     self.states[idx].assign(buf[:, 1:, :, :])
-                    res = tf.nn.depthwise_conv2d(
-                        buf, self.dw_w[idx], strides=[1, 1, 1, 1], padding="VALID", dilations=[d, 1]
-                    )
-                    res = tf.nn.bias_add(res, self.dw_b[idx])
-                    res = tf.nn.conv2d(res, self.pw_w[idx], strides=[1, 1, 1, 1], padding="VALID")
-                    res = tf.nn.bias_add(res, self.pw_b[idx])
-                    res = tf.nn.relu(res)
-                    h = h + res
+                    h = self.dw_convs[idx](buf)
+                    h = self.pw_convs[idx](h)
 
                 h_flat = tf.reshape(h, [1, channels])
-                logits = tf.nn.bias_add(tf.linalg.matmul(h_flat, self.out_w), self.out_b)
-                return tf.nn.sigmoid(logits)
+                return self.head_dense(h_flat)
 
         tf_mod = StreamingMicroModule()
 
@@ -1229,14 +1252,23 @@ def export_micro_streaming_tflite(
             inp_det = interp.get_input_details()[0]
             out_det = interp.get_output_details()[0]
             ops_used = sorted({op.get("op_name", "?") for op in interp._get_ops_details()})
+            esphome_supported_ops = {
+                "ASSIGN_VARIABLE", "CALL_ONCE", "CONCATENATION", "CONV_2D",
+                "DEPTHWISE_CONV_2D", "FULLY_CONNECTED", "LOGISTIC", "QUANTIZE",
+                "READ_VARIABLE", "RESHAPE", "SPLIT_V", "STRIDED_SLICE", "VAR_HANDLE",
+            }
+            unsupported = [op for op in ops_used if op not in esphome_supported_ops]
             logger.info(
-                "TFLite details -> input: %s (%s), output: %s (%s), ops: %s",
+                "TFLite details -> input: %s (%s, quant=%s), output: %s (%s), ops: %s",
                 inp_det["shape"].tolist(),
                 inp_det["dtype"].__name__,
+                inp_det["quantization"],
                 out_det["shape"].tolist(),
                 out_det["dtype"].__name__,
                 ops_used,
             )
+            if unsupported:
+                logger.warning("⚠️ Unsupported ops for ESPHome micro_wake_word detected: %s", unsupported)
         except Exception:
             pass
 
